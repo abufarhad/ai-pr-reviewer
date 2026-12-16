@@ -1,5 +1,8 @@
-// Command ai-pr-reviewer reviews a GitHub pull request with an LLM and posts
+// Command ai-pr-reviewer reviews GitHub pull requests with an LLM and posts
 // the findings as one PR review with inline comments.
+//
+//	ai-pr-reviewer -repo owner/repo -pr 123 [-dry-run] [-full]   CLI / GitHub Action
+//	ai-pr-reviewer mcp [-http :8080]                             MCP server (stdio or HTTP)
 package main
 
 import (
@@ -10,15 +13,13 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 )
 
 type Config struct {
-	Owner, Repo string
-	PR          int
-
 	GitHubToken string
 	GitHubAPI   string
 
@@ -26,12 +27,11 @@ type Config struct {
 	Model    string
 	APIKey   string
 	BaseURL  string
+	LLMErr   error // set when no usable LLM is configured
 
 	MinSeverity string
 	MaxComments int
 	Ignore      []string
-	DryRun      bool
-	FullReview  bool
 }
 
 var defaultIgnore = []string{
@@ -43,38 +43,76 @@ var defaultIgnore = []string{
 
 func main() {
 	log.SetFlags(0)
-	cfg, err := loadConfig()
-	if err != nil {
-		log.Fatalf("config: %v", err)
+	if len(os.Args) > 1 && os.Args[1] == "mcp" {
+		runMCP(os.Args[2:])
+		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
-	defer cancel()
-	if err := run(ctx, cfg); err != nil {
+	if err := runCLI(); err != nil {
 		log.Fatalf("review failed: %v", err)
 	}
 }
 
-func loadConfig() (Config, error) {
+func runCLI() error {
 	repo := flag.String("repo", os.Getenv("GITHUB_REPOSITORY"), "owner/repo")
-	pr := flag.Int("pr", envInt("PR_NUMBER", 0), "pull request number")
+	prNum := flag.Int("pr", envInt("PR_NUMBER", 0), "pull request number")
 	dry := flag.Bool("dry-run", envBool("DRY_RUN"), "print the review instead of posting it")
 	full := flag.Bool("full", envBool("FULL_REVIEW"), "review the whole PR even if it was reviewed before")
 	flag.Parse()
 
-	if *pr == 0 {
-		*pr = prFromEvent(os.Getenv("GITHUB_EVENT_PATH"))
+	if *prNum == 0 {
+		*prNum = prFromEvent(os.Getenv("GITHUB_EVENT_PATH"))
 	}
 	owner, name, ok := strings.Cut(*repo, "/")
 	if !ok || owner == "" || name == "" {
-		return Config{}, errors.New("set -repo owner/repo or GITHUB_REPOSITORY")
+		return errors.New("set -repo owner/repo or GITHUB_REPOSITORY")
 	}
-	if *pr == 0 {
-		return Config{}, errors.New("set -pr or PR_NUMBER (or run from a pull_request event)")
+	if *prNum == 0 {
+		return errors.New("set -pr or PR_NUMBER (or run from a pull_request event)")
+	}
+	cfg := loadConfig()
+	if cfg.GitHubToken == "" && !*dry {
+		return errors.New("GITHUB_TOKEN is required")
+	}
+	if cfg.LLMErr != nil {
+		return cfg.LLMErr
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+	gh := NewGitHub(cfg.GitHubAPI, cfg.GitHubToken)
+
+	job, err := Prepare(ctx, cfg, gh, owner, name, *prNum, *full)
+	if err != nil {
+		return err
+	}
+	if job.PR.Draft {
+		log.Printf("PR #%d is a draft, skipping", *prNum)
+		return nil
+	}
+	if job.UpToDate {
+		log.Printf("head %s already reviewed, nothing to do", short(job.Head()))
+		return nil
+	}
+	res, err := ReviewWithLLM(ctx, NewLLM(cfg), cfg.Model, job)
+	if err != nil {
+		return err
+	}
+	out, err := Publish(ctx, cfg, gh, owner, name, *prNum, job.Head(), res, job.Valid, *dry)
+	if err != nil {
+		return err
+	}
+	if *dry {
+		fmt.Println(out)
+	} else {
+		log.Print(out)
+	}
+	return nil
+}
+
+// loadConfig reads everything except the target PR from the environment.
+func loadConfig() Config {
 	cfg := Config{
-		Owner: owner, Repo: name, PR: *pr,
-		GitHubToken: os.Getenv("GITHUB_TOKEN"),
+		GitHubToken: githubToken(),
 		GitHubAPI:   envOr("GITHUB_API_URL", "https://api.github.com"),
 		Provider:    os.Getenv("LLM_PROVIDER"),
 		Model:       os.Getenv("LLM_MODEL"),
@@ -82,13 +120,7 @@ func loadConfig() (Config, error) {
 		MinSeverity: envOr("MIN_SEVERITY", "minor"),
 		MaxComments: envInt("MAX_COMMENTS", 25),
 		Ignore:      append(defaultIgnore, splitList(os.Getenv("REVIEW_IGNORE"))...),
-		DryRun:      *dry,
-		FullReview:  *full,
 	}
-	if cfg.GitHubToken == "" && !cfg.DryRun {
-		return cfg, errors.New("GITHUB_TOKEN is required")
-	}
-
 	if cfg.Provider == "" {
 		switch {
 		case os.Getenv("ANTHROPIC_API_KEY") != "":
@@ -96,7 +128,8 @@ func loadConfig() (Config, error) {
 		case os.Getenv("OPENAI_API_KEY") != "":
 			cfg.Provider = "openai"
 		default:
-			return cfg, errors.New("set ANTHROPIC_API_KEY or OPENAI_API_KEY")
+			cfg.LLMErr = errors.New("no LLM configured: set ANTHROPIC_API_KEY or OPENAI_API_KEY")
+			return cfg
 		}
 	}
 	switch cfg.Provider {
@@ -114,90 +147,93 @@ func loadConfig() (Config, error) {
 			cfg.BaseURL = "https://api.openai.com/v1"
 		}
 		if cfg.Model == "" {
-			return cfg, errors.New("LLM_MODEL is required for the openai provider")
+			cfg.LLMErr = errors.New("LLM_MODEL is required for the openai provider")
 		}
 	default:
-		return cfg, fmt.Errorf("unknown LLM_PROVIDER %q (use anthropic or openai)", cfg.Provider)
+		cfg.LLMErr = fmt.Errorf("unknown LLM_PROVIDER %q (use anthropic or openai)", cfg.Provider)
 	}
-	return cfg, nil
+	return cfg
 }
 
-func run(ctx context.Context, cfg Config) error {
-	gh := NewGitHub(cfg.GitHubAPI, cfg.GitHubToken)
-	llm := NewLLM(cfg)
+// Job is everything needed to review one PR.
+type Job struct {
+	PR          *PullRequest
+	Valid       map[string]map[int]int // commentable lines per file (full PR diff)
+	Items       []FileItem             // files to review
+	Skipped     []string               // ignored or generated files
+	Guidelines  string                 // .github/ai-review.md
+	Incremental bool
+	UpToDate    bool // head already reviewed
+}
 
-	pr, err := gh.GetPR(ctx, cfg.Owner, cfg.Repo, cfg.PR)
+func (j *Job) Head() string { return j.PR.Head.SHA }
+
+func Prepare(ctx context.Context, cfg Config, gh *GitHub, owner, repo string, n int, full bool) (*Job, error) {
+	pr, err := gh.GetPR(ctx, owner, repo, n)
 	if err != nil {
-		return fmt.Errorf("get PR: %w", err)
+		return nil, fmt.Errorf("get PR: %w", err)
 	}
-	if pr.Draft {
-		log.Printf("PR #%d is a draft, skipping", pr.Number)
-		return nil
-	}
+	job := &Job{PR: pr}
 	head := pr.Head.SHA
 
-	prFiles, err := gh.ListPRFiles(ctx, cfg.Owner, cfg.Repo, cfg.PR)
+	prFiles, err := gh.ListPRFiles(ctx, owner, repo, n)
 	if err != nil {
-		return fmt.Errorf("list PR files: %w", err)
+		return nil, fmt.Errorf("list PR files: %w", err)
 	}
-	// Lines that GitHub accepts inline comments on (the PR's full diff).
-	valid := map[string]map[int]int{}
-	for _, f := range prFiles {
-		if f.Patch != "" {
-			valid[f.Filename] = ParsePatch(f.Patch).Lines
-		}
-	}
+	job.Valid = validLines(prFiles)
 
-	// Incremental mode: only review what changed since our last review.
-	toReview, incremental := prFiles, false
-	if !cfg.FullReview {
-		if last := gh.LastReviewedSHA(ctx, cfg.Owner, cfg.Repo, cfg.PR); last == head {
-			log.Printf("head %s already reviewed, nothing to do", short(head))
-			return nil
+	toReview := prFiles
+	if !full {
+		if last := gh.LastReviewedSHA(ctx, owner, repo, n); last == head {
+			job.UpToDate = true
+			return job, nil
 		} else if last != "" {
-			files, err := gh.Compare(ctx, cfg.Owner, cfg.Repo, last, head)
+			files, err := gh.Compare(ctx, owner, repo, last, head)
 			if err != nil {
 				log.Printf("incremental compare failed (%v), reviewing the full PR", err)
 			} else {
-				toReview, incremental = onlyPRFiles(files, valid), true
+				toReview, job.Incremental = onlyPRFiles(files, job.Valid), true
 				log.Printf("incremental review: %s..%s", short(last), short(head))
 			}
 		}
 	}
 
-	guidelines, _ := gh.GetContent(ctx, cfg.Owner, cfg.Repo, ".github/ai-review.md", head)
+	job.Guidelines, _ = gh.GetContent(ctx, owner, repo, ".github/ai-review.md", head)
 
-	var items []FileItem
 	for _, f := range toReview {
-		if f.Status == "removed" || f.Patch == "" || Ignored(f.Filename, cfg.Ignore) {
+		if f.Status == "removed" || f.Patch == "" {
+			continue
+		}
+		if Ignored(f.Filename, cfg.Ignore) {
+			job.Skipped = append(job.Skipped, f.Filename)
 			continue
 		}
 		item := FileItem{Path: f.Filename, Status: f.Status, Diff: ParsePatch(f.Patch).Annotated}
-		if content, err := gh.GetContent(ctx, cfg.Owner, cfg.Repo, f.Filename, head); err == nil {
-			if IsGenerated(content) {
-				continue
-			}
-			if len(content) <= maxContextFileBytes {
-				item.Content = content
-			}
-		} else if IsGenerated(f.Patch) {
+		content, err := gh.GetContent(ctx, owner, repo, f.Filename, head)
+		if (err == nil && IsGenerated(content)) || (err != nil && IsGenerated(f.Patch)) {
+			job.Skipped = append(job.Skipped, f.Filename)
 			continue
 		}
-		items = append(items, item)
+		if err == nil && len(content) <= maxContextFileBytes {
+			item.Content = content
+		}
+		job.Items = append(job.Items, item)
 	}
+	return job, nil
+}
 
-	if len(items) == 0 {
-		log.Printf("no reviewable files")
-		return post(ctx, gh, cfg, head, ReviewResult{Summary: "No reviewable changes (only ignored, generated, or removed files)."}, nil)
-	}
-
+func ReviewWithLLM(ctx context.Context, llm LLM, model string, job *Job) (ReviewResult, error) {
 	var all ReviewResult
-	batches := Batch(items, maxBatchChars)
+	if len(job.Items) == 0 {
+		all.Summary = "No reviewable changes (only ignored, generated, or removed files)."
+		return all, nil
+	}
+	batches := Batch(job.Items, maxBatchChars)
 	for i, b := range batches {
-		log.Printf("reviewing batch %d/%d (%d files) with %s", i+1, len(batches), len(b), cfg.Model)
-		out, err := llm.Complete(ctx, SystemPrompt(guidelines), UserPrompt(pr, b, incremental))
+		log.Printf("reviewing batch %d/%d (%d files) with %s", i+1, len(batches), len(b), model)
+		out, err := llm.Complete(ctx, SystemPrompt(job.Guidelines), UserPrompt(job.PR, b, job.Incremental))
 		if err != nil {
-			return fmt.Errorf("llm batch %d: %w", i+1, err)
+			return all, fmt.Errorf("llm batch %d: %w", i+1, err)
 		}
 		res, err := ParseResult(out)
 		if err != nil {
@@ -209,35 +245,47 @@ func run(ctx context.Context, cfg Config) error {
 		}
 		all.Findings = append(all.Findings, res.Findings...)
 	}
-
-	return post(ctx, gh, cfg, head, all, valid)
+	return all, nil
 }
 
-func post(ctx context.Context, gh *GitHub, cfg Config, head string, res ReviewResult, valid map[string]map[int]int) error {
+// Publish posts the review (or renders it when dryRun) and returns a
+// human-readable report of what was posted.
+func Publish(ctx context.Context, cfg Config, gh *GitHub, owner, repo string, n int, head string, res ReviewResult, valid map[string]map[int]int, dryRun bool) (string, error) {
 	inline, outside := BuildComments(res.Findings, valid, cfg.MinSeverity, cfg.MaxComments)
 	body := ReviewBody(res, inline, outside, head)
 
-	if cfg.DryRun {
-		fmt.Println(body)
+	if dryRun {
+		var b strings.Builder
+		b.WriteString("DRY RUN, nothing posted.\n\n" + body)
 		for _, c := range inline {
-			fmt.Printf("\n--- %s:%d ---\n%s\n", c.Path, c.Line, c.Body)
+			fmt.Fprintf(&b, "\n\n--- inline %s:%d ---\n%s", c.Path, c.Line, c.Body)
 		}
-		return nil
+		return b.String(), nil
 	}
 
-	err := gh.CreateReview(ctx, cfg.Owner, cfg.Repo, cfg.PR, head, body, inline)
+	err := gh.CreateReview(ctx, owner, repo, n, head, body, inline)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.Status == 422 && len(inline) > 0 {
-		// A line GitHub refused; fall back to putting everything in the body.
 		log.Printf("inline comments rejected (%s), posting as a single comment", apiErr.Body)
 		body = ReviewBody(res, nil, append(commentsAsFindings(inline), outside...), head)
-		err = gh.CreateReview(ctx, cfg.Owner, cfg.Repo, cfg.PR, head, body, nil)
+		inline, outside = nil, append(commentsAsFindings(inline), outside...)
+		err = gh.CreateReview(ctx, owner, repo, n, head, body, nil)
 	}
 	if err != nil {
-		return fmt.Errorf("post review: %w", err)
+		return "", fmt.Errorf("post review: %w", err)
 	}
-	log.Printf("posted review with %d inline comments", len(inline))
-	return nil
+	return fmt.Sprintf("Posted review on %s/%s#%d: %d inline comments, %d in summary.\nhttps://github.com/%s/%s/pull/%d",
+		owner, repo, n, len(inline), len(outside), owner, repo, n), nil
+}
+
+func validLines(files []PRFile) map[string]map[int]int {
+	valid := map[string]map[int]int{}
+	for _, f := range files {
+		if f.Patch != "" {
+			valid[f.Filename] = ParsePatch(f.Patch).Lines
+		}
+	}
+	return valid
 }
 
 func onlyPRFiles(files []PRFile, valid map[string]map[int]int) []PRFile {
@@ -248,6 +296,19 @@ func onlyPRFiles(files []PRFile, valid map[string]map[int]int) []PRFile {
 		}
 	}
 	return out
+}
+
+// githubToken uses GITHUB_TOKEN / GH_TOKEN, else the logged-in gh CLI.
+func githubToken() string {
+	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
+		if t := os.Getenv(k); t != "" {
+			return t
+		}
+	}
+	if out, err := exec.Command("gh", "auth", "token").Output(); err == nil {
+		return strings.TrimSpace(string(out))
+	}
+	return ""
 }
 
 func prFromEvent(path string) int {

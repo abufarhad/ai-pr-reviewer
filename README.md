@@ -2,7 +2,7 @@
 
 An AI code reviewer for GitHub PRs. When someone opens or updates a PR into `dev`, it reviews the diff with an LLM and posts **one PR review with inline comments**, with GitHub suggestion blocks the author can apply in one click.
 
-It's written in Go and uses only the standard library, so it has no dependencies and builds in seconds in CI.
+It's written in Go and uses only the standard library, so it has no dependencies and builds in seconds in CI. The same binary also runs as an **MCP server**, so you can ask Claude to review a PR directly.
 
 ## What it does
 
@@ -41,7 +41,65 @@ From then on, every PR targeting `dev` gets reviewed automatically. To skip one,
 | `ignore` | | Comma-separated globs: `*.sql`, `migrations/**`, `**/testdata/**` |
 | `full-review` | `false` | `true` re-reviews the whole PR on every push |
 
-## Run locally
+## Use it from Claude (MCP server)
+
+The same binary is an MCP server, so Claude can review PRs on request ("review acme/ms-order#42"). It exposes three tools:
+
+| Tool | What it does |
+|---|---|
+| `get_pr_for_review` | Read-only. Returns the diff with line numbers, full file context, team guidelines and the review rubric. **Claude does the review itself, so no LLM key is needed.** |
+| `post_pr_review` | Posts Claude's findings as one GitHub review with inline comments and suggestions. It checks every line against the diff. Supports `dry_run`. |
+| `review_pr` | Runs the full pipeline with the server's own LLM key, the same way the GitHub Action does. |
+
+`pr` accepts a PR URL, `owner/repo#123`, or a number plus `repo`. A GitHub token is read from `GITHUB_TOKEN`, or from `gh auth token` if you're logged in with the GitHub CLI.
+
+### Install
+
+```bash
+go install github.com/abufarhad/ai-pr-reviewer@latest
+```
+
+### Claude Code
+
+```bash
+claude mcp add ai-pr-reviewer -- ai-pr-reviewer mcp
+# or with an explicit token:
+claude mcp add ai-pr-reviewer -e GITHUB_TOKEN=ghp_xxx -- ai-pr-reviewer mcp
+```
+
+### Claude Desktop
+
+Add the server to `claude_desktop_config.json` (Settings > Developer > Edit Config), then restart:
+
+```json
+{
+  "mcpServers": {
+    "ai-pr-reviewer": {
+      "command": "/Users/you/go/bin/ai-pr-reviewer",
+      "args": ["mcp"],
+      "env": { "GITHUB_TOKEN": "ghp_xxx" }
+    }
+  }
+}
+```
+
+### claude.ai custom connector (hosted, for your team)
+
+claude.ai connects from the cloud, so the server needs a public HTTPS URL:
+
+```bash
+docker build -t ai-pr-reviewer .
+docker run -p 8080:8080 \
+  -e GITHUB_TOKEN=ghp_xxx \
+  -e MCP_AUTH_TOKEN=$(openssl rand -hex 24) \
+  ai-pr-reviewer
+```
+
+Deploy it anywhere with HTTPS (Fly.io, Railway, Cloud Run, or your Kubernetes cluster behind an ingress). Then in claude.ai, add a custom connector with the URL `https://your-host/mcp/<MCP_AUTH_TOKEN>`. Clients that can send headers can use `https://your-host/mcp` with `Authorization: Bearer <MCP_AUTH_TOKEN>` instead.
+
+**Always set `MCP_AUTH_TOKEN` when hosting.** Anyone who can reach the server can post reviews using its GitHub token. Use a fine-grained token limited to your repos, with *Pull requests: read and write* and *Contents: read*.
+
+## Run locally (CLI)
 
 ```bash
 export GITHUB_TOKEN=$(gh auth token) ANTHROPIC_API_KEY=sk-ant-...
@@ -59,10 +117,12 @@ go run . -repo your-org/ms-order -pr 123 -full      # ignore previous reviews
 ## Layout
 
 ```
-main.go      config, flow (fetch > filter > batch > review > post)
+main.go      CLI, config, pipeline (Prepare > ReviewWithLLM > Publish)
+mcp.go       MCP server: stdio + Streamable HTTP, 3 tools
 github.go    GitHub REST client (PR, files, compare, contents, reviews)
 llm.go       Anthropic + OpenAI-compatible clients with retry
 diff.go      patch parsing, line mapping, ignore globs, batching
 review.go    prompt, JSON parsing, comment and summary rendering
 action.yml   composite GitHub Action
+Dockerfile   hosted MCP server image
 ```

@@ -34,9 +34,7 @@ func rank(s string) int {
 	return 2
 }
 
-const basePrompt = `You are a senior software engineer reviewing a pull request for your team.
-
-Focus on problems that matter, in this order:
+const reviewRules = `Focus on problems that matter, in this order:
 1. Bugs and wrong behaviour: logic errors, nil/null dereference, off-by-one, wrong error handling, ignored errors, broken edge cases.
 2. Security: injection (SQL, command), missing auth/permission checks, secrets in code, unsafe input handling, data leaks in logs or responses.
 3. Concurrency and resources: data races, goroutine/connection/file leaks, missing context propagation or cancellation, deadlocks, unbounded growth.
@@ -53,11 +51,13 @@ Rules:
 - "suggestion" is optional: the exact replacement code for lines start_line..line (or just line), no markdown fences, correct indentation. Only include it when you are confident it compiles and is a drop-in replacement.
 - Severity: "critical" (must fix: security hole, data loss, crash in prod), "major" (likely bug or serious problem), "minor" (should fix), "nit" (small improvement).
 - Keep "body" short and concrete: what is wrong, why it matters, how to fix.
-- "summary": 2 to 4 sentences on what this change does and its overall risk.
+- "summary": 2 to 4 sentences on what this change does and its overall risk.`
 
-Respond with ONLY this JSON, no other text:
+const jsonInstruction = `Respond with ONLY this JSON, no other text:
 {"summary": "...", "findings": [{"path": "...", "line": 0, "start_line": 0, "severity": "major", "category": "bug|security|concurrency|performance|api|maintainability|tests", "title": "...", "body": "...", "suggestion": "..."}]}
 If there are no issues, return an empty findings array.`
+
+const basePrompt = "You are a senior software engineer reviewing a pull request for your team.\n\n" + reviewRules + "\n\n" + jsonInstruction
 
 func SystemPrompt(guidelines string) string {
 	if strings.TrimSpace(guidelines) == "" {
