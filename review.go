@@ -1,9 +1,15 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -48,7 +54,9 @@ Rules:
 - Only report real, specific issues you can justify from the code shown. No praise, no generic advice, no restating what the code does.
 - Skip pure formatting and anything a linter or gofmt would catch.
 - If unsure whether something is a bug, say what you would verify instead of asserting it.
-- Understand before judging: read the PR description, commit messages, the list of changed files and the full file content, and work out what the change is trying to do. Judge the code against that intent and against how the rest of the file uses it.
+- Understand before judging. You get, in this order: an architecture brief of the whole codebase, a map of the repository (packages, files, declarations), the PR description and commits, and for each changed file its diff, its full content and related code from elsewhere in the repo (definitions the change uses, and callers of what it changes). Work out what the change is trying to do and how it fits the codebase before writing any finding.
+- Use the codebase context: flag changes that break or silently change behaviour for callers shown in the related code, that bypass the layering or conventions described in the brief, or that duplicate a helper that already exists in the repo map. Name the other file when you rely on it.
+- Related code from other files is context only: do not anchor findings on it.
 - Diff line format: added "   12 + code", unchanged "   13   code", removed "  o40 - code" (o40 = line 40 of the OLD file).
 - Anchor every finding on the exact line where the problem is (the line a developer must change), never on a function signature or blank line when the issue is inside the body.
   - For added or unchanged code: "line" = its number, "side" = "RIGHT".
@@ -79,6 +87,13 @@ func SystemPrompt(guidelines string) string {
 func UserPrompt(job *Job, files []FileItem, overview string) string {
 	pr := job.PR
 	var b strings.Builder
+	if a := strings.TrimSpace(job.Arch); a != "" {
+		b.WriteString("## Codebase architecture brief\n" + a + "\n\n")
+	}
+	if m := strings.TrimSpace(job.RepoMap); m != "" {
+		b.WriteString("## Repository map (at PR head)\n" + m + "\n\n")
+	}
+	b.WriteString("## Pull request\n")
 	fmt.Fprintf(&b, "PR #%d: %s\nBranch: %s -> %s\n", pr.Number, pr.Title, pr.Head.Ref, pr.Base.Ref)
 	if d := strings.TrimSpace(pr.Body); d != "" {
 		fmt.Fprintf(&b, "\nDescription:\n%s\n", truncate(d, 3000))
@@ -109,8 +124,44 @@ func UserPrompt(job *Job, files []FileItem, overview string) string {
 		if f.Content != "" {
 			fmt.Fprintf(&b, "<full_file_after_change>\n%s\n</full_file_after_change>\n", f.Content)
 		}
+		if f.Related != "" {
+			fmt.Fprintf(&b, "<related_code_elsewhere_in_repo>\n%s</related_code_elsewhere_in_repo>\n", f.Related)
+		}
 	}
 	return b.String()
+}
+
+const architecturePrompt = `You are a staff engineer onboarding a code reviewer to this repository. From the repository map (packages, files, declaration signatures) and the docs, write an architecture brief, at most about 60 lines of markdown bullets:
+- what the project does
+- layout: what each main directory or package is responsible for, and the layering (e.g. handler -> service -> repository)
+- key types, interfaces and entry points
+- how data flows for a typical request or job
+- conventions a change must follow: error handling, logging, DB access and transactions, auth and permissions, config, testing, naming
+- external dependencies (databases, queues, caches, other services)
+Only state what the material supports; say "unclear" rather than guessing.`
+
+// Architecture returns a brief of the whole codebase: the team's own
+// .github/ai-review-architecture.md if present, else an LLM pass over the
+// repo map and docs, cached on disk by content.
+func Architecture(ctx context.Context, llm LLM, model string, cb *Codebase) string {
+	if s := strings.TrimSpace(cb.Text[".github/ai-review-architecture.md"]); s != "" {
+		return s
+	}
+	docs := cb.Docs(maxArchInput / 4)
+	in := "## Docs\n" + docs + "\n\n## Repository map\n" + cb.RepoMap(maxArchInput-len(docs))
+	sum := sha256.Sum256([]byte(model + "\x00" + in))
+	cache := filepath.Join(cacheRoot(), "arch-"+hex.EncodeToString(sum[:8])+".md")
+	if b, err := os.ReadFile(cache); err == nil {
+		return string(b)
+	}
+	log.Printf("understanding the codebase (architecture pass over %d files)", len(cb.Files))
+	out, err := llm.Complete(ctx, architecturePrompt, in)
+	if err != nil {
+		log.Printf("architecture pass failed (%v), continuing without it", err)
+		return ""
+	}
+	os.WriteFile(cache, []byte(out), 0o644)
+	return out
 }
 
 const overviewPrompt = `You are a senior software engineer about to review a pull request. Read the whole change and write a short overview a reviewer can use as context while reviewing each file separately. Plain text bullets, at most 12:

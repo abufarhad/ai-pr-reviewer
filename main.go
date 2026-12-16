@@ -164,6 +164,9 @@ type Job struct {
 	Items       []FileItem           // files to review
 	Skipped     []string             // ignored or generated files
 	Guidelines  string               // .github/ai-review.md
+	Codebase    *Codebase            // whole repository at head (nil if it could not be loaded)
+	RepoMap     string               // compact map of the repository for review prompts
+	Arch        string               // architecture brief (LLM pass, cached, or team-written)
 	Incremental bool
 	UpToDate    bool // head already reviewed
 }
@@ -204,7 +207,20 @@ func Prepare(ctx context.Context, cfg Config, gh *GitHub, owner, repo string, n 
 		}
 	}
 
-	job.Guidelines, _ = gh.GetContent(ctx, owner, repo, ".github/ai-review.md", head)
+	// Understand the whole repository, not just the diff.
+	if cb, err := LoadCodebase(ctx, gh, owner, repo, head); err != nil {
+		log.Printf("could not load the codebase (%v); reviewing with diff context only", err)
+	} else {
+		job.Codebase = cb
+		job.RepoMap = cb.RepoMap(maxPromptRepoMap)
+		log.Printf("loaded codebase: %d files, %d Go declarations", len(cb.Files), len(cb.Defs))
+	}
+
+	if job.Codebase != nil {
+		job.Guidelines = job.Codebase.Text[".github/ai-review.md"]
+	} else {
+		job.Guidelines, _ = gh.GetContent(ctx, owner, repo, ".github/ai-review.md", head)
+	}
 
 	for _, f := range toReview {
 		if f.Status == "removed" || f.Patch == "" {
@@ -214,14 +230,24 @@ func Prepare(ctx context.Context, cfg Config, gh *GitHub, owner, repo string, n 
 			job.Skipped = append(job.Skipped, f.Filename)
 			continue
 		}
-		item := FileItem{Path: f.Filename, Status: f.Status, Diff: ParsePatch(f.Patch).Annotated}
-		content, err := gh.GetContent(ctx, owner, repo, f.Filename, head)
+		patch := ParsePatch(f.Patch)
+		item := FileItem{Path: f.Filename, Status: f.Status, Diff: patch.Annotated}
+		var content string
+		var err error
+		if text, ok := job.Codebase.file(f.Filename); ok {
+			content = text
+		} else {
+			content, err = gh.GetContent(ctx, owner, repo, f.Filename, head)
+		}
 		if (err == nil && IsGenerated(content)) || (err != nil && IsGenerated(f.Patch)) {
 			job.Skipped = append(job.Skipped, f.Filename)
 			continue
 		}
 		if err == nil && len(content) <= maxContextFileBytes {
 			item.Content = content
+		}
+		if job.Codebase != nil {
+			item.Related = job.Codebase.Related(f.Filename, patch.Added)
 		}
 		job.Items = append(job.Items, item)
 	}
@@ -234,6 +260,11 @@ func ReviewWithLLM(ctx context.Context, llm LLM, model string, job *Job) (Review
 		all.Summary = "No reviewable changes (only ignored, generated, or removed files)."
 		return all, nil
 	}
+	// Understand the codebase first: architecture brief from the repo map and docs.
+	if job.Codebase != nil {
+		job.Arch = Architecture(ctx, llm, model, job.Codebase)
+	}
+
 	batches := Batch(job.Items, maxBatchChars)
 
 	// Large PRs are reviewed in several calls. A first pass over every diff

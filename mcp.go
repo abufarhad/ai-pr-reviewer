@@ -190,7 +190,8 @@ func (s *mcpServer) dispatch(ctx context.Context, req rpcReq) (any, *rpcErr) {
 			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "ai-pr-reviewer", "version": serverVersion},
-			"instructions": "Reviews GitHub pull requests. To review a PR yourself: call get_pr_for_review, analyse it, " +
+			"instructions": "Reviews GitHub pull requests with whole-codebase context. To review a PR yourself: call get_pr_for_review, " +
+				"use search_code and read_repo_file to understand the surrounding code, analyse the change, " +
 				"show the findings to the user, then call post_pr_review if they want them posted. " +
 				"review_pr runs the server's own configured LLM instead.",
 		}, nil
@@ -269,7 +270,7 @@ func toolDefs() []map[string]any {
 		{
 			"name":        "get_pr_for_review",
 			"title":       "Get PR for review",
-			"description": "Fetch a GitHub PR prepared for code review: diffs annotated with new-file line numbers, full file content for context, team guidelines (.github/ai-review.md) and the review rubric. Large PRs are split into parts.",
+			"description": "Fetch a GitHub PR prepared for code review, with whole-codebase context: project docs, a repository map of every package and declaration, and for each changed file its annotated diff, full content, and related code elsewhere in the repo (definitions it uses, callers of what it changes). Also returns team guidelines and the review rubric. Large PRs are split into parts.",
 			"inputSchema": map[string]any{"type": "object", "required": []string{"pr"}, "properties": props(map[string]any{
 				"only_new": onlyNew,
 				"part":     map[string]any{"type": "integer", "description": "Part number for large PRs (default 1)"},
@@ -297,6 +298,28 @@ func toolDefs() []map[string]any {
 			})},
 			"annotations": map[string]any{"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true},
 		},
+		{
+			"name":        "search_code",
+			"title":       "Search the codebase",
+			"description": "Search the repository at the PR's head commit with a regular expression (falls back to literal text). Use it to find callers, implementations, existing helpers and conventions before judging a change.",
+			"inputSchema": map[string]any{"type": "object", "required": []string{"pr", "query"}, "properties": props(map[string]any{
+				"query":       map[string]any{"type": "string", "description": "Go regexp, e.g. `func \\(s \\*OrderService\\)` or `SaveOrder\\(`"},
+				"path_glob":   map[string]any{"type": "string", "description": "Optional path filter, e.g. `internal/**` or `*.sql`"},
+				"max_results": map[string]any{"type": "integer", "description": "Default 50, max 200"},
+			})},
+			"annotations": map[string]any{"readOnlyHint": true, "openWorldHint": true},
+		},
+		{
+			"name":        "read_repo_file",
+			"title":       "Read a repository file",
+			"description": "Read any file of the repository at the PR's head commit, with line numbers (up to 800 lines per call).",
+			"inputSchema": map[string]any{"type": "object", "required": []string{"pr", "path"}, "properties": props(map[string]any{
+				"path":       map[string]any{"type": "string", "description": "Path from the repo root, e.g. internal/service/order.go"},
+				"start_line": map[string]any{"type": "integer"},
+				"end_line":   map[string]any{"type": "integer"},
+			})},
+			"annotations": map[string]any{"readOnlyHint": true, "openWorldHint": true},
+		},
 	}
 }
 
@@ -308,6 +331,12 @@ type toolArgs struct {
 	Part     int             `json:"part"`
 	Summary  string          `json:"summary"`
 	Findings []Finding       `json:"findings"`
+	Query    string          `json:"query"`
+	PathGlob string          `json:"path_glob"`
+	MaxHits  int             `json:"max_results"`
+	Path     string          `json:"path"`
+	Start    int             `json:"start_line"`
+	End      int             `json:"end_line"`
 }
 
 var (
@@ -391,6 +420,27 @@ func (s *mcpServer) callTool(ctx context.Context, name string, raw json.RawMessa
 			return "", err
 		}
 		return Publish(ctx, s.cfg, s.gh, owner, repo, n, job.Head(), res, job.Valid, a.DryRun)
+
+	case "search_code", "read_repo_file":
+		pr, err := s.gh.GetPR(ctx, owner, repo, n)
+		if err != nil {
+			return "", fmt.Errorf("get PR: %w", err)
+		}
+		cb, err := LoadCodebase(ctx, s.gh, owner, repo, pr.Head.SHA)
+		if err != nil {
+			return "", fmt.Errorf("load codebase: %w", err)
+		}
+		if name == "read_repo_file" {
+			return cb.ReadFile(a.Path, a.Start, a.End)
+		}
+		if strings.TrimSpace(a.Query) == "" {
+			return "", errors.New("query is required")
+		}
+		maxHits := a.MaxHits
+		if maxHits <= 0 {
+			maxHits = 50
+		}
+		return cb.Search(a.Query, a.PathGlob, min(maxHits, 200))
 	}
 	return "", fmt.Errorf("unknown tool %q", name)
 }
@@ -423,6 +473,22 @@ func renderForReview(owner, repo string, job *Job, part int) string {
 	}
 	if len(parts) > 1 {
 		fmt.Fprintf(&b, "\n**Part %d of %d.** Call get_pr_for_review again with part=%d for the next files. Review all parts before posting.\n", part, len(parts), part+1)
+	}
+
+	if job.Codebase == nil {
+		b.WriteString("\nNote: the full codebase could not be loaded; only the diff and file content are available.\n")
+	} else if part == 1 {
+		b.WriteString("\n## Understand the codebase first\n\nBefore reviewing, read the docs and repository map below and form a picture of the architecture, layering and conventions. " +
+			"Use search_code and read_repo_file to open anything else you need (callers, interfaces, similar existing code). The related code shown under each file is a starting point, not everything.\n")
+		if a := strings.TrimSpace(job.Codebase.Text[".github/ai-review-architecture.md"]); a != "" {
+			job.Arch = a
+		}
+		if d := job.Codebase.Docs(15_000); d != "" {
+			b.WriteString("\n### Project docs\n" + d)
+		}
+		job.RepoMap = job.Codebase.RepoMap(40_000)
+	} else {
+		job.RepoMap = "" // sent with part 1
 	}
 
 	b.WriteString("\n## How to review\n\n" + reviewRules + "\n")

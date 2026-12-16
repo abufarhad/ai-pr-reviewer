@@ -4,6 +4,18 @@ An AI code reviewer for GitHub PRs. When someone opens or updates a PR into `dev
 
 It's written in Go and uses only the standard library, so it has no dependencies and builds in seconds in CI. The same binary also runs as an **MCP server**, so you can ask Claude to review a PR directly.
 
+## How it reviews
+
+**1. Understand the codebase.** It downloads the repository at the PR's head commit (one tarball request, no checkout needed) and indexes it with Go's own parser: every package, file, type, function and method signature, plus README, CLAUDE.md, AGENTS.md and `docs/`. From that repo map and the docs, a first model call writes an **architecture brief**: what the service does, its layers (handler > service > repository), key types, data flow, and the conventions a change must follow. The brief is cached. To write it yourself, commit `.github/ai-review-architecture.md` and that file is used instead.
+
+**2. Understand the PR.** Description, commit messages, every changed file and, for large PRs, an overview pass across all diffs.
+
+**3. Review each file in context.** The model gets the architecture brief, the repo map, the diff with line numbers, the full file, and **related code from the rest of the repo**:
+- definitions (with doc comments) of every function, type and constant the changed lines use, even from other packages
+- callers and other uses of every function or type the change modifies
+
+So it can catch a change that breaks a caller in another package, violates a contract documented elsewhere, bypasses your layering, or duplicates a helper that already exists.
+
 ## What it does
 
 - Reviews for bugs, security, concurrency and resource leaks, data and performance (N+1, missing transactions), and breaking API or migration changes. It skips formatting nits.
@@ -52,6 +64,10 @@ The same binary is an MCP server, so Claude can review PRs on request ("review a
 | `get_pr_for_review` | Read-only. Returns the diff with line numbers, full file context, team guidelines and the review rubric. **Claude does the review itself, so no LLM key is needed.** |
 | `post_pr_review` | Posts Claude's findings as one GitHub review with inline comments and suggestions. It checks every line against the diff. Supports `dry_run`. |
 | `review_pr` | Runs the full pipeline with the server's own LLM key, the same way the GitHub Action does. |
+| `search_code` | Regex search across the whole repo at the PR head (optional path glob). Claude uses it to find callers, implementations and existing helpers. |
+| `read_repo_file` | Reads any file in the repo at the PR head, with line numbers. |
+
+With these, Claude can read the codebase itself before reviewing: `get_pr_for_review` returns the docs, repo map and related code, and Claude can open anything else it needs.
 
 `pr` accepts a PR URL, `owner/repo#123`, or a number plus `repo`. A GitHub token is read from `GITHUB_TOKEN`, or from `gh auth token` if you're logged in with the GitHub CLI.
 
@@ -103,6 +119,9 @@ Deploy it anywhere with HTTPS (Fly.io, Railway, Cloud Run, or your Kubernetes cl
 
 ## Run locally (CLI)
 
+Set `REPO_DIR=/path/to/checkout` to use a local clone (checked out at the PR head) instead of downloading the tarball.
+
+
 ```bash
 export GITHUB_TOKEN=$(gh auth token) ANTHROPIC_API_KEY=sk-ant-...
 go run . -repo your-org/ms-order -pr 123 -dry-run   # prints the review, posts nothing
@@ -113,13 +132,15 @@ go run . -repo your-org/ms-order -pr 123 -full      # ignore previous reviews
 ## Notes
 
 - **PRs from forks** don't get repository secrets, so they won't be reviewed. Internal team branches are unaffected.
-- **Cost:** a PR costs one LLM call per roughly 120K characters of diff plus context. A typical small PR is one call.
+- **Cost:** one cached architecture call per codebase version, plus one review call per roughly 150K characters of diff and context. A typical small PR is 2 calls.
+- **Languages:** repo map, definitions and callers are Go-aware. Other languages get the file list, docs, full changed files and `search_code`.
 - **Privacy:** the PR's code is sent to the LLM provider you configure. Use a self-hosted model through `base-url` if code can't leave your infrastructure.
 
 ## Layout
 
 ```
 main.go      CLI, config, pipeline (Prepare > ReviewWithLLM > Publish)
+codebase.go  repo loading (tarball/dir), Go AST index, repo map, docs, related code, search
 mcp.go       MCP server: stdio + Streamable HTTP, 3 tools
 github.go    GitHub REST client (PR, files, compare, contents, reviews)
 llm.go       Anthropic + OpenAI-compatible clients with retry

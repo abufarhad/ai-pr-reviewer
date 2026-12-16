@@ -10,7 +10,9 @@ import (
 
 const (
 	maxContextFileBytes = 40_000  // send full file content up to this size
-	maxBatchChars       = 120_000 // prompt chars per LLM call
+	maxBatchChars       = 150_000 // prompt chars per LLM call (diff, file, related code)
+	maxPromptRepoMap    = 15_000  // repo map included in every review call
+	maxArchInput        = 120_000 // repo map + docs for the architecture pass
 )
 
 var hunkRe = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
@@ -25,13 +27,15 @@ type PatchInfo struct {
 	// NewText and OldText hold each line's code, used to re-anchor findings
 	// whose line number is slightly off.
 	NewText, OldText map[int]string
+	// Added holds new-file numbers of added lines.
+	Added map[int]bool
 	// Annotated is the patch with line numbers prefixed so the model can cite
 	// exact lines: "   12 + code", "   13   code", "  o40 - code".
 	Annotated string
 }
 
 func ParsePatch(patch string) PatchInfo {
-	info := PatchInfo{Lines: map[int]int{}, Old: map[int]int{}, NewText: map[int]string{}, OldText: map[int]string{}}
+	info := PatchInfo{Lines: map[int]int{}, Old: map[int]int{}, NewText: map[int]string{}, OldText: map[int]string{}, Added: map[int]bool{}}
 	var b strings.Builder
 	oldLine, newLine, hunk := 0, 0, -1
 	for _, l := range strings.Split(patch, "\n") {
@@ -49,6 +53,7 @@ func ParsePatch(patch string) PatchInfo {
 		switch l[0] {
 		case '+':
 			info.Lines[newLine], info.NewText[newLine] = hunk, code
+			info.Added[newLine] = true
 			fmt.Fprintf(&b, "%5d + %s\n", newLine, code)
 			newLine++
 		case '-':
@@ -157,9 +162,12 @@ type FileItem struct {
 	Path, Status string
 	Diff         string
 	Content      string
+	Related      string // code elsewhere in the repo this change interacts with
 }
 
-func (f FileItem) size() int { return len(f.Diff) + len(f.Content) + len(f.Path) + 100 }
+func (f FileItem) size() int {
+	return len(f.Diff) + len(f.Content) + len(f.Related) + len(f.Path) + 100
+}
 
 // Batch groups files so each LLM call stays under maxChars. A single file
 // larger than the limit gets its own batch without full content.
@@ -169,7 +177,7 @@ func Batch(items []FileItem, maxChars int) [][]FileItem {
 	size := 0
 	for _, it := range items {
 		if it.size() > maxChars {
-			it.Content = ""
+			it.Content, it.Related = "", ""
 		}
 		if len(cur) > 0 && size+it.size() > maxChars {
 			out = append(out, cur)

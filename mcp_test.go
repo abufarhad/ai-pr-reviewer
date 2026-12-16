@@ -56,7 +56,7 @@ func TestStdioHandshake(t *testing.T) {
 	if v := byID["1"]["result"].(map[string]any)["protocolVersion"]; v != "2025-06-18" {
 		t.Errorf("protocolVersion = %v", v)
 	}
-	if tools := byID["2"]["result"].(map[string]any)["tools"].([]any); len(tools) != 3 {
+	if tools := byID["2"]["result"].(map[string]any)["tools"].([]any); len(tools) != 5 {
 		t.Errorf("tools = %d", len(tools))
 	}
 	if !byID["3"]["result"].(map[string]any)["isError"].(bool) {
