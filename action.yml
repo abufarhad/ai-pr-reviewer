@@ -1,0 +1,53 @@
+name: AI PR Reviewer
+description: Reviews a pull request with an LLM and posts inline review comments.
+inputs:
+  github-token:
+    description: Token used to read the PR and post the review
+    default: ${{ github.token }}
+  anthropic-api-key:
+    description: Anthropic API key (uses Claude)
+    default: ""
+  openai-api-key:
+    description: Key for any OpenAI-compatible API (OpenAI, OpenRouter, Groq, Ollama...)
+    default: ""
+  provider:
+    description: anthropic or openai (auto-detected from the key if empty)
+    default: ""
+  model:
+    description: Model name (default claude-sonnet-5-5 for anthropic)
+    default: ""
+  base-url:
+    description: Override the LLM API base URL
+    default: ""
+  min-severity:
+    description: Lowest severity to report (critical, major, minor, nit)
+    default: minor
+  max-comments:
+    description: Max inline comments per review
+    default: "25"
+  ignore:
+    description: Extra comma-separated ignore globs, e.g. "migrations/**,*.sql"
+    default: ""
+  full-review:
+    description: Review the whole PR on every push instead of only new commits
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache: false
+    - shell: bash
+      run: go run -C "$GITHUB_ACTION_PATH" .
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        OPENAI_API_KEY: ${{ inputs.openai-api-key }}
+        LLM_PROVIDER: ${{ inputs.provider }}
+        LLM_MODEL: ${{ inputs.model }}
+        LLM_BASE_URL: ${{ inputs.base-url }}
+        MIN_SEVERITY: ${{ inputs.min-severity }}
+        MAX_COMMENTS: ${{ inputs.max-comments }}
+        REVIEW_IGNORE: ${{ inputs.ignore }}
+        FULL_REVIEW: ${{ inputs.full-review }}
