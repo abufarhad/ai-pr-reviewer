@@ -89,8 +89,8 @@ func TestBuildComments(t *testing.T) {
 	if !strings.Contains(inline[0].Body, "```suggestion") {
 		t.Error("expected suggestion block on first comment")
 	}
-	if inline[1].StartLine != 0 || strings.Contains(inline[1].Body, "suggestion") {
-		t.Error("cross-hunk range should drop start_line and suggestion")
+	if inline[1].StartLine != 0 || strings.Contains(inline[1].Body, "```suggestion") || !strings.Contains(inline[1].Body, "**Fix:**\n```go\nx\n```") {
+		t.Errorf("cross-hunk range should drop start_line and show the suggestion as a fix:\n%s", inline[1].Body)
 	}
 	body := ReviewBody(ReviewResult{Summary: "s"}, inline, outside, "abcdef1234")
 	if !markerRe.MatchString(body) {
@@ -133,12 +133,21 @@ func TestAnchorRelocatesByCode(t *testing.T) {
 func TestAnchorRemovedLine(t *testing.T) {
 	p := ParsePatch(samplePatch)
 	f := Finding{Line: 11, Side: "left", Code: "y := 2", Suggestion: "x"}
-	if _, ok := p.Anchor(&f); !ok || f.Side != "LEFT" || f.Suggestion != "" {
+	if _, ok := p.Anchor(&f); !ok || f.Side != "LEFT" || f.Suggestion != "" || f.Fix != "x" {
 		t.Fatalf("removed-line anchor failed: %+v ok=%v", f, ok)
 	}
 	inline, _ := BuildComments([]Finding{{Path: "a.go", Line: 11, Side: "LEFT", Code: "y := 2", Severity: "major", Body: "lost value"}},
 		map[string]PatchInfo{"a.go": p}, "minor", 10)
 	if len(inline) != 1 || inline[0].Side != "LEFT" || inline[0].Line != 11 {
 		t.Fatalf("LEFT comment not built: %+v", inline)
+	}
+}
+
+func TestCommentBodyFormat(t *testing.T) {
+	got := commentBody(Finding{Path: "svc/order.go", Severity: "major", Category: "bug", Title: "Error ignored",
+		Body: "Save can fail; the order is reported as created.", Fix: "if err := repo.Save(ctx, o); err != nil {\n\treturn err\n}"}, true)
+	want := "🟠 **Major**: Error ignored\n\nSave can fail; the order is reported as created.\n\n**Fix:**\n```go\nif err := repo.Save(ctx, o); err != nil {\n\treturn err\n}\n```"
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 }

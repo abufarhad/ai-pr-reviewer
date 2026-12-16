@@ -263,7 +263,8 @@ func toolDefs() []map[string]any {
 			"category":   map[string]any{"type": "string", "description": "bug, security, concurrency, performance, api, maintainability, tests"},
 			"title":      map[string]any{"type": "string"},
 			"body":       map[string]any{"type": "string", "description": "What is wrong, why it matters, how to fix"},
-			"suggestion": map[string]any{"type": "string", "description": "Exact replacement code for start_line..line, no fences"},
+			"suggestion": map[string]any{"type": "string", "description": "Drop-in replacement code for start_line..line (one-click apply), no fences"},
+			"fix":        map[string]any{"type": "string", "description": "Short code example of the fix (max 8 lines) when it is not a drop-in replacement, no fences"},
 		},
 	}
 	return []map[string]any{
@@ -495,7 +496,7 @@ func renderForReview(owner, repo string, job *Job, part int) string {
 	if g := strings.TrimSpace(job.Guidelines); g != "" {
 		b.WriteString("\n## Team guidelines (.github/ai-review.md)\n\n" + g + "\n")
 	}
-	b.WriteString("\n## Next step\n\nPresent the findings to the user. If they want them on GitHub, call post_pr_review with pr, summary and findings (fields: path, line, start_line, side, code, severity, category, title, body, suggestion). Anchor each finding on the exact line to change and copy that line into \"code\".\n")
+	b.WriteString("\n## Next step\n\nPresent the findings to the user. If they want them on GitHub, call post_pr_review with pr, summary and findings (fields: path, line, start_line, side, code, severity, category, title, body, suggestion or fix). Keep each comment to the point: a short title, 1 or 2 sentences, and a short code example of the fix. Anchor each finding on the exact line to change and copy that line into \"code\".\n")
 	b.WriteString("\n## Changes\n\n" + UserPrompt(job, parts[part-1], ""))
 	return b.String()
 }

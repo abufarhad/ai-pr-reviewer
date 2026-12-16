@@ -25,6 +25,7 @@ type Finding struct {
 	Title      string `json:"title"`
 	Body       string `json:"body"`
 	Suggestion string `json:"suggestion,omitempty"`
+	Fix        string `json:"fix,omitempty"` // short example of the fix when it is not a drop-in replacement
 }
 
 type ReviewResult struct {
@@ -64,13 +65,16 @@ Rules:
   - For a multi-line issue set "start_line" and "line" to the range, both in the same hunk and same side.
   - "code" = the exact text of the "line" line copied from the diff (without the number and marker). It is used to verify the anchor, so copy it precisely.
 - Do not invent line numbers. An issue that is not on any diff line (e.g. a needed change in an untouched file) goes in a finding with line 0; it is shown in the summary.
-- "suggestion" is optional, RIGHT side only: the exact replacement code for lines start_line..line (or just line), no markdown fences, original indentation. Only include it when you are confident it compiles and is a drop-in replacement.
+- Every finding must show how to fix it, with code:
+  - "suggestion": when the fix is a drop-in replacement of lines start_line..line (RIGHT side only): the exact new code for those lines, original indentation, no markdown fences. The author can apply it with one click, so it must compile.
+  - "fix": otherwise (fix spans other lines or files, or the finding is on a removed line): a SHORT code example of the solution, at most 8 lines, no markdown fences. Show only the relevant lines, not the whole function.
+  - Give one of the two, not both.
 - Severity: "critical" (must fix: security hole, data loss, crash in prod), "major" (likely bug or serious problem), "minor" (should fix), "nit" (small improvement).
-- Keep "body" short and concrete: what is wrong, why it matters, how to fix.
-- "summary": 2 to 4 sentences on what this change does and its overall risk.`
+- Be to the point. "title": under 10 words. "body": 1 or 2 short sentences: what is wrong and what breaks. No filler ("Consider...", "It might be good to..."), no restating the code, no explaining the fix in prose when the code shows it.
+- "summary": at most 3 short sentences: what this change does and its overall risk.`
 
 const jsonInstruction = `Respond with ONLY this JSON, no other text:
-{"summary": "...", "findings": [{"path": "...", "line": 0, "start_line": 0, "side": "RIGHT", "code": "exact text of line", "severity": "major", "category": "bug|security|concurrency|performance|api|maintainability|tests", "title": "...", "body": "...", "suggestion": "..."}]}
+{"summary": "...", "findings": [{"path": "...", "line": 0, "start_line": 0, "side": "RIGHT", "code": "exact text of line", "severity": "major", "category": "bug|security|concurrency|performance|api|maintainability|tests", "title": "...", "body": "...", "suggestion": "...", "fix": "..."}]}
 If there are no issues, return an empty findings array.`
 
 const basePrompt = "You are a senior software engineer reviewing a pull request for your team.\n\n" + reviewRules + "\n\n" + jsonInstruction
@@ -219,7 +223,7 @@ func BuildComments(findings []Finding, valid map[string]PatchInfo, minSeverity s
 			if h, ok := lines[f.StartLine]; ok && h == hunk {
 				c.StartLine, c.StartSide = f.StartLine, f.Side
 			} else {
-				f.Suggestion = "" // range not placeable, suggestion would replace wrong lines
+				f.demoteSuggestion() // range not placeable: one-click apply would replace wrong lines
 			}
 		}
 		c.finding = f
@@ -237,17 +241,50 @@ func commentBody(f Finding, withSuggestion bool) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s **%s**", icon, strings.ToUpper(sev[:min(1, len(sev))])+sev[min(1, len(sev)):])
-	if f.Category != "" {
-		fmt.Fprintf(&b, " · %s", f.Category)
-	}
 	if f.Title != "" {
 		fmt.Fprintf(&b, ": %s", f.Title)
 	}
-	fmt.Fprintf(&b, "\n\n%s", strings.TrimSpace(f.Body))
-	if withSuggestion && strings.TrimSpace(f.Suggestion) != "" {
-		fmt.Fprintf(&b, "\n\n```suggestion\n%s\n```", strings.TrimRight(f.Suggestion, "\n"))
+	if body := strings.TrimSpace(f.Body); body != "" {
+		fmt.Fprintf(&b, "\n\n%s", body)
+	}
+	switch suggestion, fix := strings.TrimRight(f.Suggestion, "\n "), strings.TrimRight(f.Fix, "\n "); {
+	case suggestion != "" && withSuggestion:
+		fmt.Fprintf(&b, "\n\n```suggestion\n%s\n```", suggestion)
+	case suggestion != "" || fix != "":
+		if fix == "" {
+			fix = suggestion // outside the diff: show it as a plain example
+		}
+		fmt.Fprintf(&b, "\n\n**Fix:**\n```%s\n%s\n```", codeLang(f.Path), fix)
 	}
 	return b.String()
+}
+
+// demoteSuggestion turns a suggestion that can't be applied in one click
+// into a plain fix example, so the fix is not lost.
+func (f *Finding) demoteSuggestion() {
+	if f.Fix == "" {
+		f.Fix = f.Suggestion
+	}
+	f.Suggestion = ""
+}
+
+// codeLang picks a markdown code fence language from the file extension.
+func codeLang(p string) string {
+	switch ext := strings.TrimPrefix(filepath.Ext(p), "."); ext {
+	case "go", "py", "java", "kt", "rs", "rb", "php", "sql", "sh", "yaml", "json", "proto", "swift", "scala", "c", "cpp", "tsx", "jsx":
+		return ext
+	case "yml":
+		return "yaml"
+	case "ts":
+		return "typescript"
+	case "js":
+		return "javascript"
+	case "h", "cc", "hpp":
+		return "cpp"
+	case "cs":
+		return "csharp"
+	}
+	return ""
 }
 
 func commentsAsFindings(cs []ReviewComment) []Finding {

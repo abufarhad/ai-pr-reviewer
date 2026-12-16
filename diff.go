@@ -82,7 +82,7 @@ func (p PatchInfo) Anchor(f *Finding) (int, bool) {
 	lines, text := p.Lines, p.NewText
 	if f.Side == "LEFT" {
 		lines, text = p.Old, p.OldText
-		f.Suggestion = "" // suggestions only apply to the new code
+		f.demoteSuggestion() // one-click suggestions only apply to new code
 	}
 
 	if code := normCode(f.Code); code != "" && normCode(text[f.Line]) != code {

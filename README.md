@@ -23,6 +23,20 @@ So it can catch a change that breaks a caller in another package, violates a con
 - **Comments on the exact line:** every finding cites a line number *and* quotes that line's code. If the number is slightly off, the comment is moved to the line that actually contains the quoted code. Multi-line ranges are supported.
 - **Can comment on deleted lines** too (a removed nil check, a dropped validation), not just added ones.
 - Findings that can't be placed on a diff line go into a collapsible section of the summary instead of being lost.
+- **Short, actionable comments:** a title, one or two sentences on what breaks, and a code example of the fix. When the fix replaces the commented lines, it is a GitHub suggestion the author applies in one click; otherwise it is a short **Fix:** snippet.
+
+Example comment:
+
+> 🟠 **Major**: Error from Save ignored
+>
+> If the insert fails, the API still returns 201 and the order is lost.
+>
+> **Fix:**
+> ```go
+> if err := s.repo.Save(ctx, o); err != nil {
+> 	return fmt.Errorf("save order: %w", err)
+> }
+> ```
 - **Incremental:** on each new push it reviews only the commits added since its last review, so nobody gets duplicate comments. Force-pushes fall back to a full review.
 - Skips drafts, lock files, `vendor/`, mocks, images, swag docs, and any file with a `Code generated ... DO NOT EDIT` header (sqlc, protoc, mockgen).
 - Reads optional team rules from `.github/ai-review.md` in the reviewed repo.
