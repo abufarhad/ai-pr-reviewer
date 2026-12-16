@@ -158,10 +158,12 @@ func loadConfig() Config {
 // Job is everything needed to review one PR.
 type Job struct {
 	PR          *PullRequest
-	Valid       map[string]map[int]int // commentable lines per file (full PR diff)
-	Items       []FileItem             // files to review
-	Skipped     []string               // ignored or generated files
-	Guidelines  string                 // .github/ai-review.md
+	Valid       map[string]PatchInfo // commentable lines per file (full PR diff)
+	Commits     []string             // commit message subjects
+	AllFiles    []string             // every changed file with status, for context
+	Items       []FileItem           // files to review
+	Skipped     []string             // ignored or generated files
+	Guidelines  string               // .github/ai-review.md
 	Incremental bool
 	UpToDate    bool // head already reviewed
 }
@@ -181,6 +183,10 @@ func Prepare(ctx context.Context, cfg Config, gh *GitHub, owner, repo string, n 
 		return nil, fmt.Errorf("list PR files: %w", err)
 	}
 	job.Valid = validLines(prFiles)
+	for _, f := range prFiles {
+		job.AllFiles = append(job.AllFiles, fmt.Sprintf("%s (%s)", f.Filename, f.Status))
+	}
+	job.Commits, _ = gh.ListCommitSubjects(ctx, owner, repo, n)
 
 	toReview := prFiles
 	if !full {
@@ -229,9 +235,27 @@ func ReviewWithLLM(ctx context.Context, llm LLM, model string, job *Job) (Review
 		return all, nil
 	}
 	batches := Batch(job.Items, maxBatchChars)
+
+	// Large PRs are reviewed in several calls. A first pass over every diff
+	// gives each call an understanding of the whole change.
+	overview := ""
+	if len(batches) > 1 {
+		log.Printf("understanding pass over %d files", len(job.Items))
+		var diffs []FileItem
+		for _, it := range job.Items {
+			diffs = append(diffs, FileItem{Path: it.Path, Status: it.Status, Diff: truncate(it.Diff, 20_000)})
+		}
+		in := UserPrompt(job, diffs, "")
+		if out, err := llm.Complete(ctx, overviewPrompt, truncate(in, maxBatchChars)); err == nil {
+			overview = out
+		} else {
+			log.Printf("understanding pass failed (%v), continuing without it", err)
+		}
+	}
+
 	for i, b := range batches {
 		log.Printf("reviewing batch %d/%d (%d files) with %s", i+1, len(batches), len(b), model)
-		out, err := llm.Complete(ctx, SystemPrompt(job.Guidelines), UserPrompt(job.PR, b, job.Incremental))
+		out, err := llm.Complete(ctx, SystemPrompt(job.Guidelines), UserPrompt(job, b, overview))
 		if err != nil {
 			return all, fmt.Errorf("llm batch %d: %w", i+1, err)
 		}
@@ -250,7 +274,7 @@ func ReviewWithLLM(ctx context.Context, llm LLM, model string, job *Job) (Review
 
 // Publish posts the review (or renders it when dryRun) and returns a
 // human-readable report of what was posted.
-func Publish(ctx context.Context, cfg Config, gh *GitHub, owner, repo string, n int, head string, res ReviewResult, valid map[string]map[int]int, dryRun bool) (string, error) {
+func Publish(ctx context.Context, cfg Config, gh *GitHub, owner, repo string, n int, head string, res ReviewResult, valid map[string]PatchInfo, dryRun bool) (string, error) {
 	inline, outside := BuildComments(res.Findings, valid, cfg.MinSeverity, cfg.MaxComments)
 	body := ReviewBody(res, inline, outside, head)
 
@@ -278,17 +302,17 @@ func Publish(ctx context.Context, cfg Config, gh *GitHub, owner, repo string, n 
 		owner, repo, n, len(inline), len(outside), owner, repo, n), nil
 }
 
-func validLines(files []PRFile) map[string]map[int]int {
-	valid := map[string]map[int]int{}
+func validLines(files []PRFile) map[string]PatchInfo {
+	valid := map[string]PatchInfo{}
 	for _, f := range files {
 		if f.Patch != "" {
-			valid[f.Filename] = ParsePatch(f.Patch).Lines
+			valid[f.Filename] = ParsePatch(f.Patch)
 		}
 	}
 	return valid
 }
 
-func onlyPRFiles(files []PRFile, valid map[string]map[int]int) []PRFile {
+func onlyPRFiles(files []PRFile, valid map[string]PatchInfo) []PRFile {
 	var out []PRFile
 	for _, f := range files {
 		if _, ok := valid[f.Filename]; ok {

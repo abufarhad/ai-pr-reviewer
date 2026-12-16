@@ -13,24 +13,31 @@ const (
 	maxBatchChars       = 120_000 // prompt chars per LLM call
 )
 
-var hunkRe = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+var hunkRe = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 
 type PatchInfo struct {
-	// Lines maps a new-file line number to its hunk index. These are the
-	// lines GitHub accepts inline comments on (side RIGHT).
+	// Lines maps a new-file line number to its hunk index: added and context
+	// lines, commentable with side RIGHT.
 	Lines map[int]int
-	// Annotated is the patch with new-file line numbers prefixed, so the
-	// model can cite exact lines.
+	// Old maps an old-file line number of a removed line to its hunk index,
+	// commentable with side LEFT.
+	Old map[int]int
+	// NewText and OldText hold each line's code, used to re-anchor findings
+	// whose line number is slightly off.
+	NewText, OldText map[int]string
+	// Annotated is the patch with line numbers prefixed so the model can cite
+	// exact lines: "   12 + code", "   13   code", "  o40 - code".
 	Annotated string
 }
 
 func ParsePatch(patch string) PatchInfo {
-	info := PatchInfo{Lines: map[int]int{}}
+	info := PatchInfo{Lines: map[int]int{}, Old: map[int]int{}, NewText: map[int]string{}, OldText: map[int]string{}}
 	var b strings.Builder
-	newLine, hunk := 0, -1
+	oldLine, newLine, hunk := 0, 0, -1
 	for _, l := range strings.Split(patch, "\n") {
 		if m := hunkRe.FindStringSubmatch(l); m != nil {
-			newLine, _ = strconv.Atoi(m[1])
+			oldLine, _ = strconv.Atoi(m[1])
+			newLine, _ = strconv.Atoi(m[2])
 			hunk++
 			b.WriteString(l + "\n")
 			continue
@@ -38,21 +45,80 @@ func ParsePatch(patch string) PatchInfo {
 		if hunk < 0 || l == "" {
 			continue
 		}
+		code := l[1:]
 		switch l[0] {
 		case '+':
-			info.Lines[newLine] = hunk
-			fmt.Fprintf(&b, "%5d + %s\n", newLine, l[1:])
+			info.Lines[newLine], info.NewText[newLine] = hunk, code
+			fmt.Fprintf(&b, "%5d + %s\n", newLine, code)
 			newLine++
 		case '-':
-			fmt.Fprintf(&b, "      - %s\n", l[1:])
+			info.Old[oldLine], info.OldText[oldLine] = hunk, code
+			fmt.Fprintf(&b, "%5s - %s\n", "o"+strconv.Itoa(oldLine), code)
+			oldLine++
 		case ' ':
-			info.Lines[newLine] = hunk
-			fmt.Fprintf(&b, "%5d   %s\n", newLine, l[1:])
+			info.Lines[newLine], info.NewText[newLine] = hunk, code
+			fmt.Fprintf(&b, "%5d   %s\n", newLine, code)
 			newLine++
+			oldLine++
 		}
 	}
 	info.Annotated = b.String()
 	return info
+}
+
+// Anchor validates a finding's position against the diff and fixes it when
+// the cited line number is off but the quoted code is found nearby. It
+// returns the hunk index and whether the finding can be commented inline.
+func (p PatchInfo) Anchor(f *Finding) (int, bool) {
+	f.Side = strings.ToUpper(strings.TrimSpace(f.Side))
+	if f.Side != "LEFT" {
+		f.Side = "RIGHT"
+	}
+	lines, text := p.Lines, p.NewText
+	if f.Side == "LEFT" {
+		lines, text = p.Old, p.OldText
+		f.Suggestion = "" // suggestions only apply to the new code
+	}
+
+	if code := normCode(f.Code); code != "" && normCode(text[f.Line]) != code {
+		if best := nearestMatch(text, f.Line, code); best != 0 {
+			if f.StartLine > 0 {
+				f.StartLine += best - f.Line
+			}
+			f.Line = best
+		}
+	}
+	h, ok := lines[f.Line]
+	return h, ok
+}
+
+// nearestMatch finds the line closest to want whose code equals code, or
+// failing that contains it (for quotes of at least 8 chars).
+func nearestMatch(text map[int]string, want int, code string) int {
+	best, bestDist := 0, int(^uint(0)>>1)
+	pick := func(match func(string) bool) {
+		for ln, t := range text {
+			if match(normCode(t)) {
+				if d := abs(ln - want); d < bestDist || (d == bestDist && ln < best) {
+					best, bestDist = ln, d
+				}
+			}
+		}
+	}
+	pick(func(t string) bool { return t == code })
+	if best == 0 && len(code) >= 8 {
+		pick(func(t string) bool { return strings.Contains(t, code) })
+	}
+	return best
+}
+
+func normCode(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
 
 // Ignored reports whether p matches any pattern. Supported forms:

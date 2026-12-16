@@ -7,8 +7,10 @@ It's written in Go and uses only the standard library, so it has no dependencies
 ## What it does
 
 - Reviews for bugs, security, concurrency and resource leaks, data and performance (N+1, missing transactions), and breaking API or migration changes. It skips formatting nits.
-- Sends the model the **annotated diff plus the full file after the change**, so it can see context such as callers, struct fields and imports.
-- Posts comments only on lines GitHub accepts. Findings it can't place on a line go into a collapsible section of the summary.
+- **Understands the PR before judging it:** the model gets the description, commit messages, the list of every changed file, each diff with line numbers, and the full file after the change. For large PRs that need several calls, a first pass over all files writes an overview that every later call receives.
+- **Comments on the exact line:** every finding cites a line number *and* quotes that line's code. If the number is slightly off, the comment is moved to the line that actually contains the quoted code. Multi-line ranges are supported.
+- **Can comment on deleted lines** too (a removed nil check, a dropped validation), not just added ones.
+- Findings that can't be placed on a diff line go into a collapsible section of the summary instead of being lost.
 - **Incremental:** on each new push it reviews only the commits added since its last review, so nobody gets duplicate comments. Force-pushes fall back to a full review.
 - Skips drafts, lock files, `vendor/`, mocks, images, swag docs, and any file with a `Code generated ... DO NOT EDIT` header (sqlc, protoc, mockgen).
 - Reads optional team rules from `.github/ai-review.md` in the reviewed repo.

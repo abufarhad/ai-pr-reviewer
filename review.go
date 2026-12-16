@@ -12,6 +12,8 @@ type Finding struct {
 	Path       string `json:"path"`
 	Line       int    `json:"line"`
 	StartLine  int    `json:"start_line,omitempty"`
+	Side       string `json:"side,omitempty"` // RIGHT (new code, default) or LEFT (removed line)
+	Code       string `json:"code,omitempty"` // exact text of the commented line, used to re-anchor
 	Severity   string `json:"severity"`
 	Category   string `json:"category"`
 	Title      string `json:"title"`
@@ -46,15 +48,21 @@ Rules:
 - Only report real, specific issues you can justify from the code shown. No praise, no generic advice, no restating what the code does.
 - Skip pure formatting and anything a linter or gofmt would catch.
 - If unsure whether something is a bug, say what you would verify instead of asserting it.
-- Each diff line starts with its line number in the NEW file, then "+" (added), " " (context) or "-" (removed, no number).
-- "line" must be a numbered line from the diff, preferably an added line. For a multi-line issue set "start_line" and "line" to the range (same hunk).
-- "suggestion" is optional: the exact replacement code for lines start_line..line (or just line), no markdown fences, correct indentation. Only include it when you are confident it compiles and is a drop-in replacement.
+- Understand before judging: read the PR description, commit messages, the list of changed files and the full file content, and work out what the change is trying to do. Judge the code against that intent and against how the rest of the file uses it.
+- Diff line format: added "   12 + code", unchanged "   13   code", removed "  o40 - code" (o40 = line 40 of the OLD file).
+- Anchor every finding on the exact line where the problem is (the line a developer must change), never on a function signature or blank line when the issue is inside the body.
+  - For added or unchanged code: "line" = its number, "side" = "RIGHT".
+  - For a problem caused by REMOVING code (deleted nil check, lost validation, dropped error handling): "line" = the o-number without the "o", "side" = "LEFT".
+  - For a multi-line issue set "start_line" and "line" to the range, both in the same hunk and same side.
+  - "code" = the exact text of the "line" line copied from the diff (without the number and marker). It is used to verify the anchor, so copy it precisely.
+- Do not invent line numbers. An issue that is not on any diff line (e.g. a needed change in an untouched file) goes in a finding with line 0; it is shown in the summary.
+- "suggestion" is optional, RIGHT side only: the exact replacement code for lines start_line..line (or just line), no markdown fences, original indentation. Only include it when you are confident it compiles and is a drop-in replacement.
 - Severity: "critical" (must fix: security hole, data loss, crash in prod), "major" (likely bug or serious problem), "minor" (should fix), "nit" (small improvement).
 - Keep "body" short and concrete: what is wrong, why it matters, how to fix.
 - "summary": 2 to 4 sentences on what this change does and its overall risk.`
 
 const jsonInstruction = `Respond with ONLY this JSON, no other text:
-{"summary": "...", "findings": [{"path": "...", "line": 0, "start_line": 0, "severity": "major", "category": "bug|security|concurrency|performance|api|maintainability|tests", "title": "...", "body": "...", "suggestion": "..."}]}
+{"summary": "...", "findings": [{"path": "...", "line": 0, "start_line": 0, "side": "RIGHT", "code": "exact text of line", "severity": "major", "category": "bug|security|concurrency|performance|api|maintainability|tests", "title": "...", "body": "...", "suggestion": "..."}]}
 If there are no issues, return an empty findings array.`
 
 const basePrompt = "You are a senior software engineer reviewing a pull request for your team.\n\n" + reviewRules + "\n\n" + jsonInstruction
@@ -66,14 +74,35 @@ func SystemPrompt(guidelines string) string {
 	return basePrompt + "\n\nTeam guidelines for this repository (follow them, and flag violations):\n" + guidelines
 }
 
-func UserPrompt(pr *PullRequest, files []FileItem, incremental bool) string {
+// UserPrompt renders the PR context plus the files of one batch. overview is
+// an optional first-pass summary of the whole PR (for multi-batch PRs).
+func UserPrompt(job *Job, files []FileItem, overview string) string {
+	pr := job.PR
 	var b strings.Builder
 	fmt.Fprintf(&b, "PR #%d: %s\nBranch: %s -> %s\n", pr.Number, pr.Title, pr.Head.Ref, pr.Base.Ref)
 	if d := strings.TrimSpace(pr.Body); d != "" {
-		fmt.Fprintf(&b, "Description:\n%s\n", truncate(d, 3000))
+		fmt.Fprintf(&b, "\nDescription:\n%s\n", truncate(d, 3000))
 	}
-	if incremental {
+	if len(job.Commits) > 0 {
+		b.WriteString("\nCommits:\n")
+		for _, c := range job.Commits {
+			b.WriteString("- " + c + "\n")
+		}
+	}
+	if len(job.AllFiles) > 0 {
+		b.WriteString("\nAll files changed in this PR:\n")
+		for _, f := range job.AllFiles {
+			b.WriteString("- " + f + "\n")
+		}
+	}
+	if o := strings.TrimSpace(overview); o != "" {
+		b.WriteString("\nPR overview (from a first pass over every file; use it to understand how these files fit in):\n" + o + "\n")
+	}
+	if job.Incremental {
 		b.WriteString("\nThis PR was reviewed before. The diffs below only contain the NEW commits since that review.\n")
+	}
+	if len(files) < len(job.Items) {
+		fmt.Fprintf(&b, "\nReview ONLY the %d file(s) below; the other files are reviewed separately.\n", len(files))
 	}
 	for _, f := range files {
 		fmt.Fprintf(&b, "\n### FILE: %s (%s)\n<diff>\n%s</diff>\n", f.Path, f.Status, f.Diff)
@@ -83,6 +112,12 @@ func UserPrompt(pr *PullRequest, files []FileItem, incremental bool) string {
 	}
 	return b.String()
 }
+
+const overviewPrompt = `You are a senior software engineer about to review a pull request. Read the whole change and write a short overview a reviewer can use as context while reviewing each file separately. Plain text bullets, at most 12:
+- what the PR is trying to do
+- the main pieces changed and how the files relate (who calls what, new types, changed signatures, schema changes)
+- risky areas a reviewer should check carefully, naming the file
+No findings, no line numbers, no praise.`
 
 func ParseResult(s string) (ReviewResult, error) {
 	var r ReviewResult
@@ -96,9 +131,9 @@ func ParseResult(s string) (ReviewResult, error) {
 	return r, nil
 }
 
-// BuildComments turns findings into inline comments on valid diff lines.
+// BuildComments turns findings into inline comments anchored on diff lines.
 // Findings that cannot be placed inline (or exceed max) are returned as outside.
-func BuildComments(findings []Finding, valid map[string]map[int]int, minSeverity string, max int) ([]ReviewComment, []Finding) {
+func BuildComments(findings []Finding, valid map[string]PatchInfo, minSeverity string, max int) ([]ReviewComment, []Finding) {
 	minRank := rank(minSeverity)
 	sort.SliceStable(findings, func(i, j int) bool { return rank(findings[i].Severity) > rank(findings[j].Severity) })
 
@@ -109,26 +144,34 @@ func BuildComments(findings []Finding, valid map[string]map[int]int, minSeverity
 		if rank(f.Severity) < minRank || strings.TrimSpace(f.Body) == "" {
 			continue
 		}
-		key := fmt.Sprintf("%s:%d:%s", f.Path, f.Line, f.Title)
+		patch, known := valid[f.Path]
+		hunk, ok := 0, false
+		if known {
+			hunk, ok = patch.Anchor(&f)
+		}
+		key := fmt.Sprintf("%s:%s:%d:%s", f.Path, f.Side, f.Line, f.Title)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
 
-		lines := valid[f.Path]
-		hunk, ok := lines[f.Line]
 		if !ok || len(inline) >= max {
 			outside = append(outside, f)
 			continue
 		}
-		c := ReviewComment{Path: f.Path, Line: f.Line, Side: "RIGHT", finding: f}
+		c := ReviewComment{Path: f.Path, Line: f.Line, Side: f.Side}
 		if f.StartLine > 0 && f.StartLine < f.Line {
+			lines := patch.Lines
+			if f.Side == "LEFT" {
+				lines = patch.Old
+			}
 			if h, ok := lines[f.StartLine]; ok && h == hunk {
-				c.StartLine, c.StartSide = f.StartLine, "RIGHT"
+				c.StartLine, c.StartSide = f.StartLine, f.Side
 			} else {
 				f.Suggestion = "" // range not placeable, suggestion would replace wrong lines
 			}
 		}
+		c.finding = f
 		c.Body = commentBody(f, true)
 		inline = append(inline, c)
 	}
@@ -193,7 +236,11 @@ func ReviewBody(res ReviewResult, inline []ReviewComment, outside []Finding, hea
 	if len(outside) > 0 {
 		b.WriteString("\n<details><summary>Findings not attached to a diff line</summary>\n\n")
 		for _, f := range outside {
-			fmt.Fprintf(&b, "**`%s:%d`** %s\n\n", f.Path, f.Line, commentBody(f, false))
+			loc := f.Path
+			if f.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
+			}
+			fmt.Fprintf(&b, "**`%s`** %s\n\n", loc, commentBody(f, false))
 		}
 		b.WriteString("</details>\n")
 	}

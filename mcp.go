@@ -254,8 +254,10 @@ func toolDefs() []map[string]any {
 		"required": []string{"path", "line", "severity", "body"},
 		"properties": map[string]any{
 			"path":       map[string]any{"type": "string"},
-			"line":       map[string]any{"type": "integer", "description": "Numbered line from the diff (new file side)"},
-			"start_line": map[string]any{"type": "integer", "description": "Start of a multi-line range in the same hunk"},
+			"line":       map[string]any{"type": "integer", "description": "Line number from the diff: new-file number for added/unchanged lines, or the o-number (without 'o') for removed lines; 0 if not on a diff line"},
+			"start_line": map[string]any{"type": "integer", "description": "Start of a multi-line range in the same hunk and side"},
+			"side":       map[string]any{"type": "string", "enum": []string{"RIGHT", "LEFT"}, "description": "RIGHT for added/unchanged code (default), LEFT for a removed line"},
+			"code":       map[string]any{"type": "string", "description": "Exact text of the commented line, copied from the diff; used to fix the anchor if the number is off"},
 			"severity":   map[string]any{"type": "string", "enum": []string{"critical", "major", "minor", "nit"}},
 			"category":   map[string]any{"type": "string", "description": "bug, security, concurrency, performance, api, maintainability, tests"},
 			"title":      map[string]any{"type": "string"},
@@ -427,7 +429,7 @@ func renderForReview(owner, repo string, job *Job, part int) string {
 	if g := strings.TrimSpace(job.Guidelines); g != "" {
 		b.WriteString("\n## Team guidelines (.github/ai-review.md)\n\n" + g + "\n")
 	}
-	b.WriteString("\n## Next step\n\nPresent the findings to the user. If they want them on GitHub, call post_pr_review with pr, summary and findings (fields: path, line, start_line, severity, category, title, body, suggestion).\n")
-	b.WriteString("\n## Changes\n\n" + UserPrompt(pr, parts[part-1], job.Incremental))
+	b.WriteString("\n## Next step\n\nPresent the findings to the user. If they want them on GitHub, call post_pr_review with pr, summary and findings (fields: path, line, start_line, side, code, severity, category, title, body, suggestion). Anchor each finding on the exact line to change and copy that line into \"code\".\n")
+	b.WriteString("\n## Changes\n\n" + UserPrompt(job, parts[part-1], ""))
 	return b.String()
 }

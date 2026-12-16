@@ -129,6 +129,25 @@ func (g *GitHub) ListPRFiles(ctx context.Context, owner, repo string, n int) ([]
 	return all, nil
 }
 
+// ListCommitSubjects returns the first line of each commit message (max 100).
+func (g *GitHub) ListCommitSubjects(ctx context.Context, owner, repo string, n int) ([]string, error) {
+	var commits []struct {
+		Commit struct {
+			Message string `json:"message"`
+		} `json:"commit"`
+	}
+	p := fmt.Sprintf("/repos/%s/%s/pulls/%d/commits?per_page=100", owner, repo, n)
+	if err := g.do(ctx, "GET", p, "", nil, &commits); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(commits))
+	for _, c := range commits {
+		subject, _, _ := strings.Cut(c.Commit.Message, "\n")
+		out = append(out, truncate(strings.TrimSpace(subject), 200))
+	}
+	return out, nil
+}
+
 // Compare returns files changed between two commits. It fails when the
 // branch was force-pushed (base is no longer an ancestor of head).
 func (g *GitHub) Compare(ctx context.Context, owner, repo, base, head string) ([]PRFile, error) {

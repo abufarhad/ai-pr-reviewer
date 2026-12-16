@@ -30,7 +30,10 @@ func TestParsePatch(t *testing.T) {
 	if !strings.Contains(p.Annotated, "   11 + \ty := 3") {
 		t.Errorf("annotated missing numbered added line:\n%s", p.Annotated)
 	}
-	if !strings.Contains(p.Annotated, "      - \ty := 2") {
+	if p.Old[11] != 0 || p.OldText[11] != "\ty := 2" {
+		t.Errorf("removed line not tracked: %v", p.Old)
+	}
+	if !strings.Contains(p.Annotated, "  o11 - \ty := 2") {
 		t.Errorf("annotated missing removed line:\n%s", p.Annotated)
 	}
 }
@@ -71,7 +74,7 @@ func TestParseResultWithFences(t *testing.T) {
 }
 
 func TestBuildComments(t *testing.T) {
-	valid := map[string]map[int]int{"a.go": ParsePatch(samplePatch).Lines}
+	valid := map[string]PatchInfo{"a.go": ParsePatch(samplePatch)}
 	findings := []Finding{
 		{Path: "a.go", Line: 11, Severity: "major", Title: "bad", Body: "b", Suggestion: "\ty := 2"},
 		{Path: "a.go", Line: 99, Severity: "critical", Title: "outside diff", Body: "b"},
@@ -100,5 +103,42 @@ func TestBatch(t *testing.T) {
 	b := Batch(items, 1000)
 	if len(b) != 2 || len(b[0]) != 1 || len(b[1]) != 2 {
 		t.Fatalf("unexpected batches: %d", len(b))
+	}
+}
+
+func TestAnchorRelocatesByCode(t *testing.T) {
+	p := ParsePatch(samplePatch)
+	// Model cited line 13 but quoted the code that is on line 12.
+	f := Finding{Line: 13, StartLine: 12, Code: "z := 4"}
+	if _, ok := p.Anchor(&f); !ok || f.Line != 12 || f.StartLine != 11 || f.Side != "RIGHT" {
+		t.Fatalf("got line=%d start=%d side=%s ok=%v", f.Line, f.StartLine, f.Side, ok)
+	}
+	// Correct line stays put even if another line has similar code.
+	f = Finding{Line: 42, Code: "bar()"}
+	if _, ok := p.Anchor(&f); !ok || f.Line != 42 {
+		t.Fatalf("correct anchor moved to %d", f.Line)
+	}
+	// Unknown code and invalid line: not placeable.
+	f = Finding{Line: 99, Code: "nothing like this"}
+	if _, ok := p.Anchor(&f); ok {
+		t.Fatal("expected not placeable")
+	}
+	// Way off line number but code found: relocated.
+	f = Finding{Line: 99, Code: "bar()"}
+	if _, ok := p.Anchor(&f); !ok || f.Line != 42 {
+		t.Fatalf("expected relocation to 42, got %d", f.Line)
+	}
+}
+
+func TestAnchorRemovedLine(t *testing.T) {
+	p := ParsePatch(samplePatch)
+	f := Finding{Line: 11, Side: "left", Code: "y := 2", Suggestion: "x"}
+	if _, ok := p.Anchor(&f); !ok || f.Side != "LEFT" || f.Suggestion != "" {
+		t.Fatalf("removed-line anchor failed: %+v ok=%v", f, ok)
+	}
+	inline, _ := BuildComments([]Finding{{Path: "a.go", Line: 11, Side: "LEFT", Code: "y := 2", Severity: "major", Body: "lost value"}},
+		map[string]PatchInfo{"a.go": p}, "minor", 10)
+	if len(inline) != 1 || inline[0].Side != "LEFT" || inline[0].Line != 11 {
+		t.Fatalf("LEFT comment not built: %+v", inline)
 	}
 }
